@@ -1,0 +1,143 @@
+name: Native Image
+
+# Manual only. Produces the Windows native executable for the fraud engine.
+#
+# The 0.2.0.dev0 Pyronaut CLI is not published to PyPI and its prebuilt
+# pyronaut-run-python runtime is not published for v0.2.0-SNAPSHOT, so this job
+# builds the pinned CLI commit from the fork and then compiles the application
+# with the matching GraalVM Community release. Windows Image linking needs MSVC,
+# which is preinstalled on windows-latest.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  native:
+    name: Build Windows native executable
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+      GRAALVM_VERSION: "25.6.5.1"
+      GRAALVM_URL: "https://github.com/graalvm/graalvm-ce-builds/releases/download/graal-25.6.5.1/graalvm-community-jdk-25i6-25.0.5.1_windows-x64_bin.zip"
+      PYRONAUT_REPO: "https://github.com/vinit-s-shinde/pyronaut.git"
+      PYRONAUT_COMMIT: "2f95c8601d4698e775675300f543cb9ad9f7d4a0"
+    steps:
+      - name: Check out fraud engine
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # GraalVM is installed first: the Pyronaut CLI build itself runs on it, and
+      # the application image must be produced by the same 25.6.5.1 release that
+      # ships the GraalPy/Truffle 25.6.5.1 runtime.
+      - name: Install GraalVM Community 25.6.5.1
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "graalvm.zip"
+          Invoke-WebRequest -Uri $env:GRAALVM_URL -OutFile $zip
+          $root = Join-Path $env:RUNNER_TEMP "graalvm"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          tar.exe -xf $zip -C $root
+          $jdk = (Get-ChildItem $root -Directory | Select-Object -First 1).FullName
+          if (-not (Test-Path (Join-Path $jdk "bin\java.exe"))) {
+            throw "GraalVM JDK was not extracted"
+          }
+          & (Join-Path $jdk "bin\java.exe") -version
+          $release = Get-Content (Join-Path $jdk "release") -Raw
+          if ($release -notmatch 'GRAALVM_VERSION="25\.6\.5\.1"') {
+            throw "Unexpected GraalVM version: $release"
+          }
+          "JAVA_HOME=$jdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $jdk "bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          (Join-Path $jdk "lib\svm\bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "GraalVM native-image: $(Join-Path $jdk 'lib\svm\bin\native-image.exe')"
+
+      # The SDK wheel embeds the CLI plus its JVM tool distributions, so this is a
+      # plain JVM build (installDist + pip wheel). No native launchers are needed.
+      - name: Build Pyronaut CLI wheel
+        shell: pwsh
+        run: |
+          $checkout = Join-Path $env:RUNNER_TEMP "pyronaut"
+          git init $checkout
+          git -C $checkout remote add origin $env:PYRONAUT_REPO
+          git -C $checkout fetch --depth 1 origin $env:PYRONAUT_COMMIT
+          git -C $checkout checkout --detach FETCH_HEAD
+          Push-Location $checkout
+          .\gradlew.bat :micronaut-pyronaut:buildSdkWheel --no-daemon --console=plain
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { throw "Pyronaut wheel build failed with exit code $code" }
+          $wheel = Get-ChildItem (Join-Path $checkout "pyronaut\build\wheel\dist\pyronaut-*.whl") |
+            Select-Object -First 1
+          if (-not $wheel) { throw "Pyronaut CLI wheel was not produced" }
+          "Wheel: $($wheel.FullName) ($([math]::Round($wheel.Length/1MB,1)) MB)"
+          python -m pip install --force-reinstall $wheel.FullName
+          pyronaut --version
+
+      - name: Install dependencies and validate configuration
+        shell: pwsh
+        run: |
+          pyronaut doctor
+          pyronaut install
+          pyronaut validate-config
+
+      - name: Build native image
+        shell: pwsh
+        run: |
+          # --no-sbom: GraalVM Community does not expose -H:IncludeSBOM.
+          pyronaut build --native -- --no-sbom
+          $exe = Join-Path $env:GITHUB_WORKSPACE "__pyronaut__\native\pyronaut-fraud-engine.exe"
+          if (-not (Test-Path $exe)) { throw "Native executable not found at $exe" }
+          "Native executable: $exe ($([math]::Round((Get-Item $exe).Length/1MB,1)) MB)"
+
+      - name: Smoke-test the native executable
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE "__pyronaut__\native\pyronaut-fraud-engine.exe"
+          $stdout = Join-Path $env:RUNNER_TEMP "native-server.out"
+          $stderr = Join-Path $env:RUNNER_TEMP "native-server.err"
+          $started = Get-Date
+          $process = Start-Process -FilePath $exe -PassThru `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+          $healthy = $false
+          for ($i = 0; $i -lt 240; $i++) {
+            if ($process.HasExited) { break }
+            try {
+              $health = Invoke-RestMethod -Uri "http://127.0.0.1:8080/health" -TimeoutSec 2
+              $healthy = $true
+              break
+            } catch {
+              Start-Sleep -Milliseconds 250
+            }
+          }
+          if (-not $healthy) {
+            Get-Content $stdout -ErrorAction SilentlyContinue | Select-Object -Last 80
+            Get-Content $stderr -ErrorAction SilentlyContinue | Select-Object -Last 80
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            throw "Native executable did not become healthy"
+          }
+          "Healthy after $([math]::Round(((Get-Date) - $started).TotalMilliseconds)) ms"
+          $health | ConvertTo-Json -Compress
+          $score = Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/stats" -TimeoutSec 5
+          $score | ConvertTo-Json -Compress
+          Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+
+      - name: Upload native executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: pyronaut-fraud-engine-native
+          path: |
+            __pyronaut__/native/**
+          if-no-files-found: error
+          retention-days: 7
