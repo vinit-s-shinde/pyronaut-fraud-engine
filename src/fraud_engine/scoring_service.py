@@ -120,6 +120,11 @@ class ScoringService:
     def rules_snapshot(self) -> dict[str, object]:
         return self._scorer.snapshot()
 
+    def cache_backend(self) -> str:
+        """``caffeine`` on the JVM, or ``python-ttl`` in a pristine native image."""
+
+        return self._cache.backend
+
     def reload_rules(self, overrides: RuleOverrides) -> dict[str, object]:
         return self._scorer.reload(overrides)
 

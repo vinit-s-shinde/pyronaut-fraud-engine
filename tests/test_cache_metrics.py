@@ -1,6 +1,7 @@
-"""Unit tests for Caffeine caches and in-memory metrics."""
+"""Unit tests for the cache backends and in-memory metrics."""
 
-from fraud_engine.cache import RiskProfileCache
+from fraud_engine import cache as cache_module
+from fraud_engine.cache import RiskProfileCache, _TtlCache
 from fraud_engine.metrics import MetricsCollector
 
 
@@ -13,6 +14,7 @@ def test_account_profiles_are_cached():
     assert first.risk_tier in ("low", "medium", "high")
     assert first.baseline_amount > 0
     snapshot = cache.snapshot()
+    assert snapshot["backend"] == "caffeine"
     assert snapshot["account_profiles"]["hits"] >= 1
     assert snapshot["account_profiles"]["estimated_size"] >= 1
 
@@ -35,6 +37,57 @@ def test_merchant_weights_are_cached():
     assert cache.merchant_weight("grocery") == 1.0
     assert cache.merchant_weight("unknown_category") == 1.0
     assert cache.snapshot()["merchant_weights"]["estimated_size"] >= 1
+
+
+def test_python_ttl_cache_matches_the_caffeine_contract():
+    now = [1_000.0]
+    cache = _TtlCache(2, 60, clock=lambda: now[0])
+
+    assert cache.getIfPresent("missing") is None
+    cache.put("a", 1)
+    assert cache.getIfPresent("a") == 1
+
+    now[0] += 61
+    assert cache.getIfPresent("a") is None
+
+    cache.put("b", 2)
+    cache.put("c", 3)
+    cache.put("d", 4)
+    assert cache.estimatedSize() == 2
+    assert cache.getIfPresent("b") is None
+    cache.invalidate("c")
+    assert cache.estimatedSize() == 1
+
+    stats = cache.stats()
+    assert stats.requestCount() == 4
+    assert stats.hitCount() == 1
+    assert stats.missCount() == 3
+    assert stats.evictionCount() == 2
+    assert 0.0 <= stats.hitRate() <= 1.0
+
+
+def _raise_host_interop_error():
+    raise AttributeError("foreign object has no attribute 'newBuilder'")
+
+
+def test_cache_falls_back_to_python_ttl_without_host_interop(monkeypatch):
+    monkeypatch.setattr(
+        cache_module, "_caffeine_cache_factory", _raise_host_interop_error
+    )
+
+    cache = RiskProfileCache()
+
+    assert cache.backend == "python-ttl"
+    assert "AttributeError" in (cache.backend_error or "")
+    assert cache.block_reason("acct_blocked_001") is not None
+    assert cache.merchant_weight("crypto") == 2.5
+    assert cache.get_account_profile("acct_fallback").account_id == "acct_fallback"
+
+    snapshot = cache.snapshot()
+    assert snapshot["backend"] == "python-ttl"
+    assert snapshot["account_profiles"]["estimated_size"] == 1
+    assert snapshot["blocklist"]["estimated_size"] == 3
+    assert snapshot["merchant_weights"]["estimated_size"] >= 1
 
 
 def test_metrics_record_and_percentiles():

@@ -221,6 +221,13 @@ Micronaut stack; only the execution mode differs. The production runtime bundles
 application's `/health` route, so `config/application.toml` disables
 `endpoints.health`.
 
+GraalPy calls Caffeine through reflection-based host interop, so native images
+must preserve the Caffeine package. That flag is checked in as
+`config/META-INF/native-image/pyronaut-fraud-engine/app/native-image.properties`,
+which lets a bare `pyronaut build --native` produce a working executable. If the
+metadata is ever missing, the cache reports `"backend": "python-ttl"` on
+`/health` and `/api/v1/stats` instead of failing at startup.
+
 Native Image on Windows links with the Microsoft C++ toolchain, which GraalVM
 does not bundle. A local `pyronaut build --native` therefore also needs Visual
 Studio 2022 Build Tools with the *Desktop development with C++* workload and

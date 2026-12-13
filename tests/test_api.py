@@ -184,6 +184,7 @@ def test_stats_report_windows_cache_rules_and_latency(http):
     assert body["windows"]["active_accounts"] >= 3
     assert body["windows"]["tracked_events"] >= 3
     assert body["cache"]["account_profiles"]["estimated_size"] >= 3
+    assert body["cache"]["backend"] in ("caffeine", "python-ttl")
     assert body["rules"]["version"].startswith("pyronaut-risk-")
     assert body["maintenance"]["runs"] >= 0
     assert body["latency_us"]["p50"] >= 0

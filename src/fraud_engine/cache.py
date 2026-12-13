@@ -1,15 +1,27 @@
-"""Caffeine-backed caches for account profiles, blocklists, and merchant risk."""
+"""In-process TTL caches for account profiles, blocklists, and merchant risk.
+
+Caffeine (from Micronaut's ``micronaut-cache-caffeine`` module) is the primary
+backend. GraalPy reaches it through host interop, which needs the Caffeine
+package registered for reflection in a native image: without that metadata the
+class symbol resolves but its members stay hidden from Python. When Caffeine is
+unreachable the cache degrades to a pure-Python TTL cache with the same
+contract, so the application still starts and scores. Either way the data stays
+inside this process: no Redis, no database, no network hop.
+"""
 
 import threading
+import time
 import zlib
+from collections.abc import Callable
+from dataclasses import dataclass
 
-import java
 from jakarta.inject import Singleton
 
 from .domain import AccountProfile
 
-Duration = java.type("java.time.Duration")
-Caffeine = java.type("com.github.benmanes.caffeine.cache.Caffeine")
+PROFILE_TTL_SECONDS = 15 * 60
+BLOCKLIST_TTL_SECONDS = 5 * 60
+MERCHANT_TTL_SECONDS = 60 * 60
 
 BLOCKLIST_SEEDS: dict[str, str] = {
     "account:acct_blocked_001": "account on the sanctions blocklist",
@@ -32,36 +44,169 @@ MERCHANT_WEIGHTS: dict[str, float] = {
 }
 
 
+def _caffeine_cache_factory() -> Callable[[int, int], object]:
+    """Build a ``(maximum_size, ttl_seconds) -> cache`` factory or raise.
+
+    The probe cache exercises every interop call this application makes. A
+    native image compiled without the Caffeine package-preservation flag fails
+    here instead of failing later on a request thread.
+    """
+
+    import java
+
+    caffeine = java.type("com.github.benmanes.caffeine.cache.Caffeine")
+    duration = java.type("java.time.Duration")
+
+    def build(maximum_size: int, ttl_seconds: int) -> object:
+        return (
+            caffeine.newBuilder()
+            .maximumSize(maximum_size)
+            .expireAfterWrite(duration.ofSeconds(ttl_seconds))
+            .recordStats()
+            .build()
+        )
+
+    probe = build(1, 1)
+    probe.put("probe", "probe")
+    if probe.getIfPresent("probe") != "probe":
+        raise RuntimeError("Caffeine host interop returned an unusable cache")
+    return build
+
+
+@dataclass(frozen=True)
+class _TtlStats:
+    """The subset of Caffeine's ``CacheStats`` this application reads."""
+
+    requests: int
+    hits: int
+    misses: int
+    evictions: int
+
+    def requestCount(self) -> int:
+        return self.requests
+
+    def hitCount(self) -> int:
+        return self.hits
+
+    def missCount(self) -> int:
+        return self.misses
+
+    def evictionCount(self) -> int:
+        return self.evictions
+
+    def hitRate(self) -> float:
+        if self.requests == 0:
+            return 1.0
+        return self.hits / self.requests
+
+
+class _TtlCache:
+    """Minimal thread-safe TTL cache with Caffeine's method names.
+
+    Used only when host interop to Caffeine is unavailable, for example in a
+    native image built without the package-preservation metadata.
+    """
+
+    def __init__(
+        self,
+        maximum_size: int,
+        ttl_seconds: int,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._maximum_size = maximum_size
+        self._ttl_seconds = ttl_seconds
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._entries: dict[object, tuple[float, object]] = {}
+        self._requests = 0
+        self._hits = 0
+        self._misses = 0
+        self._evictions = 0
+
+    def _drop_if_expired(self, key: object, now: float) -> bool:
+        entry = self._entries.get(key)
+        if entry is None:
+            return False
+        if entry[0] > now:
+            return False
+        del self._entries[key]
+        self._evictions += 1
+        return True
+
+    def getIfPresent(self, key: object) -> object | None:
+        now = self._clock()
+        with self._lock:
+            self._requests += 1
+            if self._drop_if_expired(key, now):
+                self._misses += 1
+                return None
+            entry = self._entries.get(key)
+            if entry is None:
+                self._misses += 1
+                return None
+            self._hits += 1
+            return entry[1]
+
+    def put(self, key: object, value: object) -> None:
+        now = self._clock()
+        with self._lock:
+            self._drop_if_expired(key, now)
+            self._entries[key] = (now + self._ttl_seconds, value)
+            while len(self._entries) > self._maximum_size:
+                del self._entries[next(iter(self._entries))]
+                self._evictions += 1
+
+    def invalidate(self, key: object) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def estimatedSize(self) -> int:
+        now = self._clock()
+        with self._lock:
+            stale = [key for key, entry in self._entries.items() if entry[0] <= now]
+            for key in stale:
+                del self._entries[key]
+                self._evictions += 1
+            return len(self._entries)
+
+    def stats(self) -> _TtlStats:
+        with self._lock:
+            return _TtlStats(
+                requests=self._requests,
+                hits=self._hits,
+                misses=self._misses,
+                evictions=self._evictions,
+            )
+
+
 @Singleton
 class RiskProfileCache:
     """TTL caches shared by every request thread.
 
-    Micronaut's Caffeine module provides the Caffeine classes on the classpath.
-    Values stay in-process: no Redis or database round trip is required.
+    Backed by Caffeine when GraalPy can reach it, otherwise by ``_TtlCache``.
+    ``backend`` and ``backend_error`` make the active choice visible through
+    ``/health`` and ``/api/v1/stats``.
     """
 
     def __init__(self) -> None:
-        self._profiles = (
-            Caffeine.newBuilder()
-            .maximumSize(10_000)
-            .expireAfterWrite(Duration.ofMinutes(15))
-            .recordStats()
-            .build()
-        )
-        self._blocklist = (
-            Caffeine.newBuilder()
-            .maximumSize(50_000)
-            .expireAfterWrite(Duration.ofMinutes(5))
-            .recordStats()
-            .build()
-        )
-        self._merchant_weights = (
-            Caffeine.newBuilder()
-            .maximumSize(1_000)
-            .expireAfterWrite(Duration.ofHours(1))
-            .recordStats()
-            .build()
-        )
+        self.backend = "caffeine"
+        self.backend_error: str | None = None
+        build: Callable[[int, int], object] | None = None
+        try:
+            build = _caffeine_cache_factory()
+        except Exception as exc:  # host interop or missing reflection metadata
+            self.backend = "python-ttl"
+            self.backend_error = f"{type(exc).__name__}: {exc}"
+
+        if build is not None:
+            self._profiles = build(10_000, PROFILE_TTL_SECONDS)
+            self._blocklist = build(50_000, BLOCKLIST_TTL_SECONDS)
+            self._merchant_weights = build(1_000, MERCHANT_TTL_SECONDS)
+        else:
+            self._profiles = _TtlCache(10_000, PROFILE_TTL_SECONDS)
+            self._blocklist = _TtlCache(50_000, BLOCKLIST_TTL_SECONDS)
+            self._merchant_weights = _TtlCache(1_000, MERCHANT_TTL_SECONDS)
+
         self._profile_lock = threading.Lock()
         for key, reason in BLOCKLIST_SEEDS.items():
             self._blocklist.put(key, reason)
@@ -161,6 +306,8 @@ class RiskProfileCache:
 
     def snapshot(self) -> dict[str, object]:
         return {
+            "backend": self.backend,
+            "backend_error": self.backend_error,
             "account_profiles": {
                 "estimated_size": int(self._profiles.estimatedSize()),
                 **self._stats_view(self._profiles),

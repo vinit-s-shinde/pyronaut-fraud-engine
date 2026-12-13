@@ -189,7 +189,8 @@ class ServiceInfoController:
                 "features": {
                     "in_process_python_scoring": True,
                     "sliding_windows": ["1m", "5m", "1h"],
-                    "caffeine_cache": True,
+                    "cache_backend": self._scoring.cache_backend(),
+                    "caffeine_cache": self._scoring.cache_backend() == "caffeine",
                     "websocket_alerts": "/ws/alerts",
                     "hot_rule_reload": True,
                 },

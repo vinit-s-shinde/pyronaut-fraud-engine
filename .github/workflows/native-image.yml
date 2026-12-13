@@ -136,7 +136,10 @@ jobs:
           Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue |
             Select-Object Name, @{n='allocated_mb';e={$_.AllocatedBaseSize}}, @{n='peak_mb';e={$_.PeakUsage}}
           # --no-sbom: GraalVM Community does not expose -H:IncludeSBOM.
-          pyronaut build --native -- --no-sbom
+          # -H:Preserve: GraalPy reaches Caffeine through reflection-based host
+          # interop, so its members must survive native-image analysis. The same
+          # flag is checked in as config/META-INF/native-image/.../native-image.properties.
+          pyronaut build --native -- --no-sbom "-H:Preserve=package=com.github.benmanes.caffeine.*"
           $exe = Join-Path $env:GITHUB_WORKSPACE "__pyronaut__\native\pyronaut-fraud-engine.exe"
           if (-not (Test-Path $exe)) { throw "Native executable not found at $exe" }
           "Native executable: $exe ($([math]::Round((Get-Item $exe).Length/1MB,1)) MB)"
@@ -169,8 +172,34 @@ jobs:
           }
           "Healthy after $([math]::Round(((Get-Date) - $started).TotalMilliseconds)) ms"
           $health | ConvertTo-Json -Compress
-          $score = Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/stats" -TimeoutSec 5
-          $score | ConvertTo-Json -Compress
+          $stats = Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/stats" -TimeoutSec 5
+          $stats | ConvertTo-Json -Compress
+          if ($stats.cache.backend -notin @("caffeine", "python-ttl")) {
+            throw "Unexpected cache backend: $($stats.cache.backend)"
+          }
+          # Exercise the Python scoring path, not just startup: this runs the
+          # rules, the cache, the windows, and the simulator-free fast path.
+          $tx = @{
+            tx_id = "native-smoke-1"
+            account_id = "acct_native_smoke"
+            amount = 42.5
+            card_hash = "card_native_smoke"
+            currency = "USD"
+            merchant_category = "electronics"
+            ip = "198.51.100.7"
+            country = "US"
+            lat = 37.7749
+            lon = -122.4194
+          } | ConvertTo-Json
+          $scored = Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/transactions/score" -Method Post -ContentType "application/json" -Body $tx -TimeoutSec 10
+          $scored | ConvertTo-Json -Compress -Depth 5
+          if ($scored.decision -notin @("ALLOW", "CHALLENGE", "BLOCK")) {
+            throw "Scoring endpoint returned no decision"
+          }
+          $rules = Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/rules" -TimeoutSec 5
+          if ($rules.rules.Count -ne 8) {
+            throw "Expected 8 rules, got $($rules.rules.Count)"
+          }
           Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
 
       - name: Upload native executable
