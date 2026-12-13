@@ -221,6 +221,24 @@ Micronaut stack; only the execution mode differs. The production runtime bundles
 application's `/health` route, so `config/application.toml` disables
 `endpoints.health`.
 
+Native Image on Windows links with the Microsoft C++ toolchain, which GraalVM
+does not bundle. A local `pyronaut build --native` therefore also needs Visual
+Studio 2022 Build Tools with the *Desktop development with C++* workload and
+`vswhere.exe` on `PATH`, in addition to a GraalVM Community release matching the
+GraalPy runtime (`25.6.5.1` here). On a machine without MSVC, run the checked-in
+workflow instead, which needs no local toolchain, Docker, or database:
+
+```powershell
+gh workflow run native-image.yml --ref master
+gh run watch
+gh run download <run-id> -n pyronaut-fraud-engine-native -D native-out
+```
+
+The workflow builds the pinned Pyronaut CLI from source (the `0.2.0.dev0`
+release is not on PyPI), compiles the executable with GraalVM Community
+`25.6.5.1` on a `windows-latest` runner, smoke-tests `/health` and
+`/api/v1/stats`, and uploads `__pyronaut__/native/**`.
+
 ## Project layout
 
 ```
