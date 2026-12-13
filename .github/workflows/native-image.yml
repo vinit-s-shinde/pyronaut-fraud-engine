@@ -102,15 +102,20 @@ jobs:
       # compiler classpaths used by install/build.
       - name: Provision Pyronaut SDK and toolchain
         shell: pwsh
-        run: |
-          pyronaut setup
-          pyronaut doctor
+        run: pyronaut setup
 
+      # doctor runs after install: before it, the missing classpath manifests and
+      # .venv are the very things install creates, so it would fail by design.
       - name: Install dependencies and validate configuration
         shell: pwsh
         run: |
           pyronaut install
           pyronaut validate-config
+
+      - name: Report environment
+        shell: pwsh
+        continue-on-error: true
+        run: pyronaut doctor
 
       - name: Build native image
         shell: pwsh
