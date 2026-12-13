@@ -1,0 +1,2 @@
+[micronaut.application]
+name = 'pyronaut-fraud-engine'
