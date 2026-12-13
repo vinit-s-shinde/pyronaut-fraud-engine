@@ -121,7 +121,20 @@ jobs:
 
       - name: Build native image
         shell: pwsh
+        env:
+          # The hosted runner's default ~13 GiB builder heap runs out while
+          # encoding the GraalPy/Truffle metadata (OutOfMemoryError after ~2 h).
+          # These are the settings Pyronaut's own native-wheels CI uses on a
+          # 16 GiB runner; the bigger heap is backed by the Windows pagefile.
+          NATIVE_IMAGE_OPTIONS: >-
+            -J-Xmx20g -J-XX:-UseParallelGC -J-XX:+UseG1GC
+            -H:+UnlockExperimentalVMOptions -H:DeadlockWatchdogInterval=30 -H:-UnlockExperimentalVMOptions
         run: |
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object @{n='total_mb';e={[math]::Round($_.TotalVisibleMemorySize/1KB,0)}},
+                          @{n='free_mb';e={[math]::Round($_.FreePhysicalMemory/1KB,0)}}
+          Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue |
+            Select-Object Name, @{n='allocated_mb';e={$_.AllocatedBaseSize}}, @{n='peak_mb';e={$_.PeakUsage}}
           # --no-sbom: GraalVM Community does not expose -H:IncludeSBOM.
           pyronaut build --native -- --no-sbom
           $exe = Join-Path $env:GITHUB_WORKSPACE "__pyronaut__\native\pyronaut-fraud-engine.exe"
