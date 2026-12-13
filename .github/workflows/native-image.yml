@@ -63,6 +63,17 @@ jobs:
           (Join-Path $jdk "lib\svm\bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           "GraalVM native-image: $(Join-Path $jdk 'lib\svm\bin\native-image.exe')"
 
+      - name: Cache Gradle and the GraalPy SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.pyronaut/sdks
+          key: pyronaut-${{ env.PYRONAUT_COMMIT }}-${{ env.GRAALVM_VERSION }}
+          restore-keys: |
+            pyronaut-${{ env.PYRONAUT_COMMIT }}-
+
       # The SDK wheel embeds the CLI plus its JVM tool distributions, so this is a
       # plain JVM build (installDist + pip wheel). No native launchers are needed.
       - name: Build Pyronaut CLI wheel
@@ -85,10 +96,19 @@ jobs:
           python -m pip install --force-reinstall $wheel.FullName
           pyronaut --version
 
+      # The 0.2.0.dev0 CLI has no published setup state, so provision it: this
+      # locates the GraalVM JDK, downloads GraalPy 3.13 (25.6.5) if it is not
+      # cached, seeds the bundled Pyronaut modules into ~/.m2 and resolves the
+      # compiler classpaths used by install/build.
+      - name: Provision Pyronaut SDK and toolchain
+        shell: pwsh
+        run: |
+          pyronaut setup
+          pyronaut doctor
+
       - name: Install dependencies and validate configuration
         shell: pwsh
         run: |
-          pyronaut doctor
           pyronaut install
           pyronaut validate-config
 
