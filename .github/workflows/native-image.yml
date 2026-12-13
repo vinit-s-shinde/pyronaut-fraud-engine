@@ -22,7 +22,9 @@ jobs:
   native:
     name: Build Windows native executable
     runs-on: windows-latest
-    timeout-minutes: 150
+    # A Truffle + GraalPy image on a 4-vCPU runner takes 60-120 minutes, so the
+    # cap must leave room for image analysis, compilation and linking.
+    timeout-minutes: 360
     env:
       PYTHONUTF8: "1"
       GRAALVM_VERSION: "25.6.5.1"
