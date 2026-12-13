@@ -195,7 +195,7 @@ pyronaut validate-config
 pyronaut test
 ```
 
-At the time of writing: **67 tests pass** in roughly 33 seconds.
+At the time of writing: **69 tests pass** in roughly 75 seconds.
 
 ## Performance
 
@@ -212,7 +212,9 @@ java -jar dist/pyronaut-fraud-engine-1.0.0.jar
 pyronaut build --jvm
 
 # Standalone native executable (AOT)
-pyronaut build --native
+pyronaut build --native -- `
+  --no-sbom `
+  "-H:Preserve=package=com.github.benmanes.caffeine.*"
 ```
 
 JVM and native builds of this project contain the same Python rules and the same
@@ -221,12 +223,14 @@ Micronaut stack; only the execution mode differs. The production runtime bundles
 application's `/health` route, so `config/application.toml` disables
 `endpoints.health`.
 
-GraalPy calls Caffeine through reflection-based host interop, so native images
-must preserve the Caffeine package. That flag is checked in as
-`config/META-INF/native-image/pyronaut-fraud-engine/app/native-image.properties`,
-which lets a bare `pyronaut build --native` produce a working executable. If the
-metadata is ever missing, the cache reports `"backend": "python-ttl"` on
-`/health` and `/api/v1/stats` instead of failing at startup.
+GraalPy calls Caffeine through reflection-based host interop, so the Caffeine
+package has to be preserved at image build time with
+`-H:Preserve=package=com.github.benmanes.caffeine.*`. Native Image accepts that
+option only on the command line, not in `META-INF/native-image` properties, so
+the checked-in workflow passes it explicitly together with `--no-sbom` (GraalVM
+Community does not ship an SBOM generator). A build without the flag still
+starts: the cache reports `"backend": "python-ttl"` on `/health` and
+`/api/v1/stats` instead of failing at startup.
 
 Native Image on Windows links with the Microsoft C++ toolchain, which GraalVM
 does not bundle. A local `pyronaut build --native` therefore also needs Visual
@@ -255,7 +259,7 @@ src/
     controllers.py             # scoring, rules, stats, simulate + /health
     scoring_service.py         # in-process pipeline: windows -> cache -> rules -> alerts
     window_store.py            # thread-safe 1m/5m/1h sliding windows (Java-backed state)
-    cache.py                   # Caffeine profile/blocklist/merchant caches
+    cache.py                   # Caffeine caches with a native-safe TTL fallback
     maintenance.py             # @Scheduled eviction + active metrics
     metrics.py                 # decisions, rule hits, latency percentiles
     rules.py                   # eight Python rules + composite score + hot reload
